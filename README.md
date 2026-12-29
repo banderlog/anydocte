@@ -78,13 +78,21 @@ TESSERACT_CUSTOM_CONFIG='-l eng --psm 6' \
 
 #### 1.2 Docker way
 
-Build the matching image locally (do not assume the published `latest` has v1):
+Both Nix images ship the installed application, Python dependencies, Poppler,
+libmagic and OCR data. They start directly with `python -m anydocte`, without
+pip or internet access. Use a private service network for clients. The root
+filesystem can be read-only with a writable `/tmp` for worker scratch files.
+Building may require network access for missing Nix inputs. See the
+[image build, dependency updates and offline verification guide](dockerhub_notes.md).
+
+Build and run locally on Linux x86-64 (use `docker_slim.nix` for eng/ukr/rus):
 
 ```bash
 nix-build docker_full.nix
 docker load < result
 # Set VERSION to the version reported by docker load:
-docker run --rm -p 127.0.0.1:5005:5005 -e PDF_DPI=300 "anydocte:${VERSION}-full"
+docker run --rm --pull=never --read-only --tmpfs /tmp:mode=1777 \
+  -p 127.0.0.1:5005:5005 -e PDF_DPI=300 "anydocte:${VERSION}-full"
 ```
 
 ### 2. Configure Open WebUI

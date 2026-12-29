@@ -111,6 +111,9 @@ tests/               # pytest: unit (monkeypatched) + full-pipeline (real OCR)
     ├── test_pdf.py  # pdf branch logic, inspector stubbed (no OCR)
     └── ...          # test_api / test_cli / test_config / test_dispatch /
                      # test_pipeline (the only real-OCR tier)
+docker_image.nix     # shared image definition; no pip at boot
+nix/pdf-inspector/default.nix  # standalone Rust/Python derivation
+check_images.sh      # real HTTP smoke with Docker networking disabled
 docker_slim.nix      # image: eng+ukr+rus tessdata
 docker_full.nix      # image: all tesseract languages
 nixcage.vm.nix       # dev VM: system packages + LD_LIBRARY_PATH for libmagic
@@ -153,8 +156,11 @@ Run ALL of the following before declaring a change done, and report results:
 /workspace/.venv/bin/python -m anydocte --help
 # Nix syntax check (this VM's /nix/store is read-only, use a scratch store):
 nix-instantiate --store /tmp/opencode/nixstore --parse \
-  docker_slim.nix docker_full.nix nixcage.vm.nix
+  docker_slim.nix docker_full.nix docker_image.nix nix/pdf-inspector/default.nix nixcage.vm.nix
 ```
+
+For image changes, also build, load and run `./check_images.sh` as described
+in [dockerhub_notes.md](dockerhub_notes.md). Both variants must run offline.
 
 Full-pipeline smoke (real OCR; the stack is guaranteed in §6):
 
@@ -178,18 +184,10 @@ curl -s -X PUT localhost:5005/v1/process --data-binary @a.pdf
   Flakes that fetch nixpkgs cannot be evaluated in this VM.
 - Tesseract 5.5.3 (full language set) and `poppler-utils` are installed in
   the VM system packages; they power the full-pipeline tests (§5).
-- `python-magic` is a ctypes wrapper that `dlopen()`s **native libmagic** at
-  import time, so `LD_LIBRARY_PATH` must point at it or every import of
-  `anydocte.extractors` fails. It is set declaratively via
-  `pkgs.lib.makeLibraryPath` in three places, whose contents are *not*
-  identical: `nixcage.vm.nix` (`environment.variables`, for the bare venv)
-  needs only `[ pkgs.file ]`, while the `libPath` in `docker_slim.nix` /
-  `docker_full.nix` also carries `pkgs.zlib`, because `libmagic.so.1` links
-  `libz.so.1` and an image has no system zlib to fall back on. Only
-  `pkgs.file` is required for libmagic itself; keep it in the package list of
-  any environment that runs this code. Before adding anything else to a
-  `libPath`, check with `ldd` that something in the stack (libmagic,
-  tesseract, poppler, Pillow) actually links it.
+- `python-magic` loads native libmagic. The bare virtualenv needs `pkgs.file`
+  in `LD_LIBRARY_PATH` (see `nixcage.vm.nix`). In images Nixpkgs patches
+  `python-magic` to reference libmagic directly. Prefer Nixpkgs packages and
+  build missing `pdf-inspector` from the pinned sdist and vendored Cargo.lock.
   After editing `nixcage.vm.nix`, run `nixcage sync` and reboot the VM for
   the change to land.
 - **Git: the agent has no credentials.** Commits may be created locally when
