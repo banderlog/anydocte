@@ -2,8 +2,7 @@
 
 Private raw-byte document extraction for Open WebUI and structured API clients.
 See **[HTTP API v1 and migration guide](API.md)** for examples, metadata,
-page numbering, error handling and resource limits. Breaking change: `POST /`
-and unversioned `/process` are removed. Pin the old release for legacy callers.
+page numbering, error handling and resource limits. 
 
 | Method | Path          | Result                                           |
 | ---    | ---           | ---                                              |
