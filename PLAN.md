@@ -9,3 +9,10 @@ for legacy callers). Keep health stable. No publication or deployment.
    Serialize separately for Open WebUI and structured clients such as Beth.
 3. Update the constitution, API reference and migration guide. Verify unit,
    real pipeline, CLI, Nix syntax and external loader checks on loopback.
+
+## Encoding fallback patch
+
+1. Pin the three observed misses and reject binary or structured false positives.
+2. After existing format handlers, check libmagic encoding and validate the
+   complete payload before returning `native_text`; preserve sniffed MIME.
+3. Document the fallback and verify both clients, real OCR, CLI and Nix syntax.

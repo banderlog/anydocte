@@ -6,13 +6,15 @@ client-supplied filename never influences routing.
 
 import logging
 import mimetypes
+import re
+from typing import Optional
 
 import anydoc
 import magic
 
 from ..config import Settings
-from . import image, pdf
 from ..result import Result
+from . import image, pdf
 
 logger = logging.getLogger("extractor-proxy")
 
@@ -29,6 +31,44 @@ ANYDOC_EXTENSIONS = (
     ".ods",
     ".odp",
 )
+
+
+# Some structured formats have printable headers or entirely ASCII source.
+# Never treat their representation as the document's searchable text.
+_NON_TEXT_MIMES = frozenset(
+    {
+        "application/octet-stream",
+        "application/pdf",
+        "application/postscript",
+        "application/rtf",
+        "text/rtf",
+        "application/vnd.ms-excel",
+        "application/x-ole-storage",
+        "application/zip",
+    }
+)
+_BINARY_CONTROLS = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+
+
+def _fallback_text(data: bytes, mime: str) -> Optional[str]:
+    """Recognize text even when libmagic assigns a non-text MIME type."""
+    if mime in _NON_TEXT_MIMES:
+        return None
+    if mime != "image/svg+xml" and mime.startswith(
+        ("image/", "audio/", "video/", "font/")
+    ):
+        return None
+    encoding = magic.Magic(mime_encoding=True).from_buffer(data)
+    if encoding not in ("us-ascii", "utf-8"):
+        return None
+    # libmagic may classify a prefix. Validate the entire payload without
+    # replacement so a binary suffix can't silently enter the text index.
+    if _BINARY_CONTROLS.search(data):
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def _decode_text(data: bytes) -> str:
@@ -61,5 +101,9 @@ def extract(data: bytes, settings: Settings) -> Result:
 
     if mime_type.startswith("text/"):
         return Result(mime_type, "native_text", _decode_text(data))
+
+    text = _fallback_text(data, mime_type)
+    if text is not None:
+        return Result(mime_type, "native_text", text)
 
     return Result(mime_type, "unsupported", "")

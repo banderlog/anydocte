@@ -14,7 +14,8 @@ raw document bytes over HTTP and returns extracted text content.
 
 Pipeline by file type (dispatch lives in `src/anydocte/extractors/__init__.py`).
 Routing is **content-based**: the MIME type is sniffed from the bytes with
-libmagic and mapped to an extension via `mimetypes.guess_extension`. The
+libmagic and mapped to an extension via `mimetypes.guess_extension`. After explicit handlers and `text/*`,
+use the guarded libmagic encoding fallback defined in [API.md](API.md). The
 client-supplied `X-Filename` is ignored: never use it for logging or routing.
 
 See [API.md](API.md) for versioned methods and [README.md](README.md) for

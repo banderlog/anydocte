@@ -292,3 +292,58 @@ def test_real_png_bytes_route_by_content(monkeypatch):
     PILImage.new("L", (8, 8), 255).save(buf, format="PNG")
     result = extractors.extract(buf.getvalue(), SETTINGS)
     assert (result.text, result.method) == ("<img>", "image_ocr")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "  Вишневий сад\n".encode(),
+        b'{"station":"Orchard"}',
+        b'{"key":1}\n{"key":2}\n',
+        b'<?xml version="1.0"?><item>Orchard</item>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><text>Orchard</text></svg>',
+    ],
+)
+def test_real_magic_text_outside_text_mime(data):
+    mime = extractors.magic.from_buffer(data, mime=True)
+    result = extractors.extract(data, SETTINGS)
+    assert result == Result(mime, "native_text", data.decode())
+
+
+@pytest.mark.parametrize(
+    "mime",
+    [
+        "application/postscript",
+        "application/vnd.ms-excel",
+        "application/x-ole-storage",
+        "application/zip",
+        "application/octet-stream",
+        "image/x-portable-bitmap",
+        "audio/mpeg",
+        "video/mp4",
+        "font/woff",
+    ],
+)
+def test_non_document_formats_reject_ascii_source(mime, sniff):
+    sniff(mime)
+    assert extractors.extract(b"plain ASCII source", SETTINGS).outcome == "unsupported"
+
+
+@pytest.mark.parametrize("suffix", [b"\x00", b"\xff", b"\x01"])
+def test_fallback_checks_beyond_magic_prefix(sniff, suffix):
+    sniff("application/json")
+    data = b"abc " * 400000 + suffix
+    assert extractors.extract(data, SETTINGS).outcome == "unsupported"
+
+
+def test_unknown_mime_uses_encoding_not_mime_alone(sniff, monkeypatch):
+    from unittest.mock import Mock
+
+    sniff("application/x-unusual")
+    probe = Mock()
+    monkeypatch.setattr(extractors.magic, "Magic", probe)
+    probe.return_value.from_buffer.return_value = "binary"
+    assert extractors.extract(b"plain ASCII", SETTINGS).outcome == "unsupported"
+    probe.return_value.from_buffer.return_value = "us-ascii"
+    assert extractors.extract(b"plain ASCII", SETTINGS).method == "native_text"
+    probe.assert_called_with(mime_encoding=True)

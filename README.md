@@ -20,6 +20,7 @@ filename, so a mislabeled upload still takes the right path:
 | csv                                         | anydoc → markdown (falls back to plain text if unparseable) |
 | doc/docx/odt/ppt/pptx/rtf/epub/xlsx/ods/odp | anydoc → markdown                                           |
 | any other `text/*`                          | decoded as UTF-8 directly                                   |
+| Other verified ASCII/UTF-8 (e.g. JSON, JSONL, SVG) | original source text, not rendered or parsed |
 | anything else                               | reported as unsupported                                     |
 
 > [!note]

@@ -89,6 +89,20 @@ HTTP 200 describes the extraction outcome, **not** whether indexing succeeded:
 | `image_ocr` | Image OCR, no PDF page information | true |
 | `unsupported` | No supported handler, including legacy XLS | false |
 
+### How `native_text` is selected
+
+Explicit formats (including PDF, Office, RTF, images and CSV) take precedence.
+Remaining `text/*` input is decoded as UTF-8 with replacement as before. For
+other eligible MIME types, libmagic must report `us-ascii` or `utf-8` and the
+entire payload must be valid UTF-8 without binary control characters. The
+fallback excludes opaque binary streams, ZIP, legacy XLS/OLE, PostScript,
+fonts and media other than SVG. It does not guess legacy character sets.
+
+Both routes return JSON, JSON Lines, XML and SVG **as source text** when
+recognized, not as rendered documents. Treat the output as untrusted text,
+not markup. `mime` always retains the original libmagic classification, even
+when it is surprising (e.g. indented UTF-8 text detected as `application/x-dtsz`).
+
 ## Health and failures
 
 `GET /health` reports liveness and configuration, not available slots or an
