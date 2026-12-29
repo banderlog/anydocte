@@ -13,6 +13,7 @@ import pytest
 import anydocte.extractors as extractors
 from anydocte.config import Settings
 from anydocte.extractors import image, pdf
+from anydocte.result import Result
 
 SETTINGS = Settings(max_workers=1, tesseract_config="-l eng", pdf_dpi=150)
 
@@ -53,20 +54,25 @@ def sniff(monkeypatch):
 def test_image_mimes_route_to_ocr(mime, sniff, monkeypatch):
     sniff(mime)
     monkeypatch.setattr(image, "extract", lambda data, s: "<img>")
-    assert extractors.extract(b"x", SETTINGS) == ("<img>", "Image OCR")
+    result = extractors.extract(b"x", SETTINGS)
+    assert (result.text, result.method) == ("<img>", "image_ocr")
 
 
 def test_pdf_routes_to_pdf_extractor(sniff, monkeypatch):
     sniff("application/pdf")
-    monkeypatch.setattr(pdf, "extract", lambda data, s: "<pdf>")
-    assert extractors.extract(b"x", SETTINGS) == ("<pdf>", "PDF Inspector / OCR")
+    monkeypatch.setattr(
+        pdf, "extract", lambda data, s: Result("application/pdf", "pdf_ocr", "<pdf>")
+    )
+    result = extractors.extract(b"x", SETTINGS)
+    assert (result.text, result.method) == ("<pdf>", "pdf_ocr")
 
 
 @pytest.mark.parametrize("mime", ANYDOC_MIMES)
 def test_anydoc_mimes_route_to_anydoc(mime, sniff, monkeypatch):
     sniff(mime)
     monkeypatch.setattr(anydoc, "to_markdown_bytes", lambda data, *a, **kw: "<office>")
-    assert extractors.extract(b"x", SETTINGS) == ("<office>", "Anydoc Native")
+    result = extractors.extract(b"x", SETTINGS)
+    assert (result.text, result.method) == ("<office>", "anydoc")
 
 
 def test_csv_passes_explicit_format_to_anydoc(sniff, monkeypatch):
@@ -79,7 +85,8 @@ def test_csv_passes_explicit_format_to_anydoc(sniff, monkeypatch):
         return "<csv>"
 
     monkeypatch.setattr(anydoc, "to_markdown_bytes", fake)
-    assert extractors.extract(b"a,b\n1,2\n", SETTINGS) == ("<csv>", "Anydoc Native")
+    result = extractors.extract(b"a,b\n1,2\n", SETTINGS)
+    assert (result.text, result.method) == ("<csv>", "anydoc")
     assert seen["fmt"] == "csv"
 
 
@@ -91,8 +98,9 @@ def test_corrupt_csv_falls_back_to_plain_text(sniff, monkeypatch):
         raise ValueError("record 2: wrong number of fields")
 
     monkeypatch.setattr(anydoc, "to_markdown_bytes", boom)
-    content, method = extractors.extract(b"a,b,c\n1,2\n", SETTINGS)
-    assert method == "Native Text (CSV fallback)"
+    result = extractors.extract(b"a,b,c\n1,2\n", SETTINGS)
+    content, method = result.text, result.method
+    assert method == "csv_fallback"
     assert content == "a,b,c\n1,2\n"
 
 
@@ -104,8 +112,9 @@ def test_corrupt_csv_fallback_survives_bad_utf8(sniff, monkeypatch):
         raise ValueError("parse error")
 
     monkeypatch.setattr(anydoc, "to_markdown_bytes", boom)
-    content, method = extractors.extract(b"a,b\n1,\xff\xfe\n", SETTINGS)
-    assert method == "Native Text (CSV fallback)"
+    result = extractors.extract(b"a,b\n1,\xff\xfe\n", SETTINGS)
+    content, method = result.text, result.method
+    assert method == "csv_fallback"
     assert "a,b" in content
 
 
@@ -118,14 +127,16 @@ def test_csv_fallback_is_logged(sniff, monkeypatch, caplog):
     monkeypatch.setattr(anydoc, "to_markdown_bytes", boom)
     with caplog.at_level("WARNING", logger="extractor-proxy"):
         extractors.extract(b"a,b\n1\n", SETTINGS)
-    assert "anydoc failed to parse CSV (ragged rows)" in caplog.text
+    assert "CSV parse failed" in caplog.text
+    assert "ragged rows" not in caplog.text
 
 
 def test_healthy_csv_does_not_use_fallback(sniff, monkeypatch):
     """The happy path must stay on anydoc, not silently degrade."""
     sniff("text/csv")
     monkeypatch.setattr(anydoc, "to_markdown_bytes", lambda data, *a, **kw: "| a |")
-    assert extractors.extract(b"a\n1\n", SETTINGS) == ("| a |", "Anydoc Native")
+    result = extractors.extract(b"a\n1\n", SETTINGS)
+    assert (result.text, result.method) == ("| a |", "anydoc")
 
 
 def test_non_csv_anydoc_failure_still_propagates(sniff, monkeypatch):
@@ -142,13 +153,14 @@ def test_non_csv_anydoc_failure_still_propagates(sniff, monkeypatch):
 
 def test_plain_text_is_decoded_natively(sniff):
     sniff("text/plain")
-    assert extractors.extract(b"hello world", SETTINGS) == ("hello world", "Native Text")
+    result = extractors.extract(b"hello world", SETTINGS)
+    assert (result.text, result.method) == ("hello world", "native_text")
 
 
 def test_single_column_csv_is_sniffed_as_plain_text(sniff, monkeypatch):
     """libmagic needs a delimiter to say `text/csv`.
 
-    A one-column file is reported `text/plain`, so it takes the Native Text
+    A one-column file is reported `text/plain`, so it takes the native_text
     path rather than anydoc. Content is preserved, just not tabulated. Pinned
     so the behaviour is not mistaken for a regression.
     """
@@ -158,33 +170,37 @@ def test_single_column_csv_is_sniffed_as_plain_text(sniff, monkeypatch):
         raise AssertionError("single-column CSV must not reach anydoc")
 
     monkeypatch.setattr(anydoc, "to_markdown_bytes", unexpected)
-    assert extractors.extract(b"name\nbolt\nnut\n", SETTINGS) == (
+    result = extractors.extract(b"name\nbolt\nnut\n", SETTINGS)
+    assert (result.text, result.method) == (
         "name\nbolt\nnut\n",
-        "Native Text",
+        "native_text",
     )
 
 
 def test_text_subtype_without_extension_falls_back_to_native_text(sniff):
     """text/* with no mimetypes extension still decodes instead of failing."""
     sniff("text/x-shellscript")
-    assert extractors.extract(b"#!/bin/sh\n", SETTINGS) == (
+    result = extractors.extract(b"#!/bin/sh\n", SETTINGS)
+    assert (result.text, result.method) == (
         "#!/bin/sh\n",
-        "Native Text",
+        "native_text",
     )
 
 
 def test_invalid_utf8_is_replaced_not_raised(sniff):
     sniff("text/plain")
-    content, method = extractors.extract(b"ok \xff\xfe bad", SETTINGS)
-    assert method == "Native Text"
+    result = extractors.extract(b"ok \xff\xfe bad", SETTINGS)
+    content, method = result.text, result.method
+    assert method == "native_text"
     assert "ok " in content
 
 
 def test_unknown_binary_is_unsupported(sniff):
     sniff("application/octet-stream")
-    assert extractors.extract(b"\x00\x01garbage", SETTINGS) == (
+    result = extractors.extract(b"\x00\x01garbage", SETTINGS)
+    assert (result.text, result.method) == (
         "",
-        "Unsupported filetype",
+        "unsupported",
     )
 
 
@@ -206,8 +222,9 @@ def test_legacy_xls_and_bare_ole2_are_unsupported(mime, sniff):
     route to it (and correctly propagate a 500 when genuinely malformed).
     """
     sniff(mime)
-    content, method = extractors.extract(b"\xd0\xcf\x11\xe0garbage", SETTINGS)
-    assert method == "Unsupported filetype"
+    result = extractors.extract(b"\xd0\xcf\x11\xe0garbage", SETTINGS)
+    content, method = result.text, result.method
+    assert method == "unsupported"
     assert content == ""
 
 
@@ -218,9 +235,10 @@ def test_legacy_doc_and_ppt_do_reach_anydoc(mime, sniff, monkeypatch):
     """The counterpart: doc/ppt ARE anydoc formats, so they must be routed."""
     sniff(mime)
     monkeypatch.setattr(anydoc, "to_markdown_bytes", lambda data, *a, **kw: "<legacy>")
-    assert extractors.extract(b"\xd0\xcf\x11\xe0x", SETTINGS) == (
+    result = extractors.extract(b"\xd0\xcf\x11\xe0x", SETTINGS)
+    assert (result.text, result.method) == (
         "<legacy>",
-        "Anydoc Native",
+        "anydoc",
     )
 
 
@@ -240,7 +258,8 @@ def test_anydoc_receives_no_explicit_format_for_office(sniff, monkeypatch):
         return "<office>"
 
     monkeypatch.setattr(anydoc, "to_markdown_bytes", fake)
-    assert extractors.extract(b"PK\x03\x04", SETTINGS) == ("<office>", "Anydoc Native")
+    result = extractors.extract(b"PK\x03\x04", SETTINGS)
+    assert (result.text, result.method) == ("<office>", "anydoc")
     assert seen["fmt"] is None, "office paths must not pass an explicit format"
     assert seen["kw"] == {}
     assert seen["data"] == b"PK\x03\x04"
@@ -255,7 +274,8 @@ def test_settings_passed_through(sniff, monkeypatch):
         return "ok"
 
     monkeypatch.setattr(image, "extract", fake)
-    assert extractors.extract(b"x", SETTINGS) == ("ok", "Image OCR")
+    result = extractors.extract(b"x", SETTINGS)
+    assert (result.text, result.method) == ("ok", "image_ocr")
     assert captured["s"] is SETTINGS
 
 
@@ -270,4 +290,5 @@ def test_real_png_bytes_route_by_content(monkeypatch):
     monkeypatch.setattr(image, "extract", lambda data, s: "<img>")
     buf = io.BytesIO()
     PILImage.new("L", (8, 8), 255).save(buf, format="PNG")
-    assert extractors.extract(buf.getvalue(), SETTINGS) == ("<img>", "Image OCR")
+    result = extractors.extract(buf.getvalue(), SETTINGS)
+    assert (result.text, result.method) == ("<img>", "image_ocr")

@@ -24,13 +24,10 @@ def test_bare_defaults(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     args = cli.build_arg_parser(Settings.from_env()).parse_args([])
     assert (args.host, args.port) == ("0.0.0.0", 5005)
-    assert (
-        cli.settings_from_args(args)
-        == Settings(
-            max_workers=os.cpu_count() or 4,
-            tesseract_config="-l eng+ukr+rus --oem 1 --psm 3",
-            pdf_dpi=200,
-        )
+    assert cli.settings_from_args(args) == Settings(
+        max_workers=os.cpu_count() or 4,
+        tesseract_config="-l eng+ukr+rus --oem 1 --psm 3",
+        pdf_dpi=200,
     )
 
 
@@ -88,3 +85,27 @@ def test_bad_config_exits_with_a_readable_message(monkeypatch, var, value, expec
         cli.main()
 
     assert expected in str(excinfo.value)
+
+
+def test_limits(monkeypatch):
+    monkeypatch.setenv("MAX_BYTES", "512")
+    monkeypatch.setenv("MAX_PAGES", "10")
+    monkeypatch.setenv("TIMEOUT_SECONDS", "30")
+    settings = Settings.from_env()
+    assert (settings.max_bytes, settings.max_pages, settings.timeout_seconds) == (
+        512,
+        10,
+        30,
+    )
+    parser = cli.build_arg_parser(settings)
+    parsed = cli.settings_from_args(
+        parser.parse_args(
+            ["--max-bytes", "256", "--max-pages", "8", "--timeout-seconds", "20"]
+        )
+    )
+    assert (parsed.max_bytes, parsed.max_pages, parsed.timeout_seconds) == (256, 8, 20)
+    for name in ("MAX_BYTES", "MAX_PAGES", "TIMEOUT_SECONDS"):
+        with monkeypatch.context() as m:
+            m.setenv(name, "0")
+            with pytest.raises(ValueError, match=name.lower()):
+                Settings.from_env()

@@ -1,45 +1,77 @@
-"""FastAPI application factory: HTTP ingestion and routing only."""
+"""Bounded raw uploads and two projections of a shared extraction result."""
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request
 
-from . import __version__
+from . import __version__, worker
 from .config import Settings
-from .extractors import extract
+from .result import PageLimitExceeded, Result
 
 logger = logging.getLogger("extractor-proxy")
+RAW = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "application/octet-stream": {
+                "schema": {"type": "string", "format": "binary"}
+            }
+        },
+    }
+}
+
+
+def metadata(result: Result) -> dict[str, Any]:
+    return {
+        "provider_version": __version__,
+        "mime": result.mime,
+        "method": result.method,
+        "ocr": result.ocr,
+    }
+
+
+def structured(result: Result) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        **metadata(result),
+        "outcome": result.outcome,
+        "text": result.text.strip(),
+        "page_count": result.page_count,
+        "pages": None
+        if result.pages is None
+        else [
+            {"page": i, "text": text, "ocr": result.ocr, "method": result.method}
+            for i, text in enumerate(result.pages)
+        ],
+    }
+
+
+def documents(result: Result) -> list[dict[str, Any]]:
+    if result.outcome == "unsupported":
+        raise HTTPException(415, "Unsupported document type.")
+    if result.outcome == "empty":
+        raise HTTPException(422, "No readable text.")
+    meta = metadata(result)
+    if result.page_count is not None:
+        meta["page_count"] = result.page_count
+    if result.pages is None:
+        return [{"page_content": result.text.strip(), "metadata": meta}]
+    return [
+        {"page_content": text.strip(), "metadata": {**meta, "page": i}}
+        for i, text in enumerate(result.pages)
+        if text.strip()
+    ]
 
 
 def create_app(settings: Settings) -> FastAPI:
-    executor = ThreadPoolExecutor(max_workers=settings.max_workers)
-
-    @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        # Drain in-flight extractions: an OCR job killed mid-flight would
-        # fail a request that was about to succeed.
-        executor.shutdown(wait=True)
-
-    app = FastAPI(
-        title="Open WebUI Universal Document Extraction Proxy",
-        version=__version__,
-        lifespan=lifespan,
-    )
+    app = FastAPI(title="AnyDocTE", version=__version__)
     app.state.settings = settings
-    app.state.executor = executor
+    slots = asyncio.Semaphore(settings.max_workers)
 
-    # Both handlers are annotated `Any` on purpose: a concrete return type
-    # would make FastAPI infer a response_model and filter the payload, and
-    # the exact response shapes are frozen by CONSTITUTION.md §3.
     @app.get("/health")
-    async def health_check() -> Any:
+    async def health_check() -> dict[str, Any]:
         return {
             "status": "healthy",
             "max_workers": settings.max_workers,
@@ -47,42 +79,48 @@ def create_app(settings: Settings) -> FastAPI:
             "pdf_dpi": settings.pdf_dpi,
         }
 
-    async def ingest(request: Request, filename: str) -> tuple[bytes, str]:
-        file_bytes = await request.body()
-        logger.info(
-            f"Ingested via Raw Stream: '{filename}' [Size: {len(file_bytes)} bytes]"
-        )
-        return file_bytes, filename
+    async def ingest(request: Request) -> Result:
+        length = request.headers.get("content-length")
+        if length is not None and int(length) > settings.max_bytes:
+            raise HTTPException(413, "Upload exceeds byte limit.")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > settings.max_bytes:
+                raise HTTPException(413, "Upload exceeds byte limit.")
+            body.extend(chunk)
+        if not body:
+            raise HTTPException(400, "Empty request payload received.")
+        return await worker.run(bytes(body), settings)
 
-    async def extract_content(
-        request: Request,
-        x_filename: Optional[str] = Header(None, alias="X-Filename"),
-    ) -> Any:
-        filename = x_filename or "document.docx"
-        file_bytes, filename = await ingest(request, filename)
+    async def process(request: Request) -> Result:
+        # No await between checking capacity and immediate acquire.
+        if slots.locked():
+            raise HTTPException(503, "Extractor busy.", headers={"Retry-After": "1"})
+        async with slots:
+            try:
+                result = await asyncio.wait_for(
+                    ingest(request), settings.timeout_seconds
+                )
+            except HTTPException:
+                raise
+            except PageLimitExceeded:
+                raise HTTPException(413, "PDF exceeds page limit.") from None
+            except asyncio.TimeoutError:
+                raise HTTPException(504, "Extraction deadline exceeded.") from None
+            except Exception:
+                logger.error("Extraction failed")
+                raise HTTPException(500, "Extraction failed.") from None
+            logger.info(
+                "Extraction outcome=%s method=%s", result.outcome, result.method
+            )
+            return result
 
-        if not file_bytes:
-            raise HTTPException(
-                status_code=400, detail="Empty request payload received."
-            )
+    @app.put("/v1/process", openapi_extra=RAW)
+    async def open_webui(request: Request) -> list[dict[str, Any]]:
+        return documents(await process(request))
 
-        loop = asyncio.get_running_loop()
-        try:
-            content, method = await loop.run_in_executor(
-                executor, lambda: extract(file_bytes, settings)
-            )
-            logger.info(f"SUCCESS: Extracted '{filename}' [Method: {method}]")
-            return {"page_content": content.strip(), "metadata": {}}
-        except Exception as e:
-            logger.error(
-                f"FAILURE: Processing error on '{filename}'. Details: {str(e)}"
-            )
-            return JSONResponse(
-                status_code=500,
-                content={"detail": f"Internal pipeline crash: {str(e)}"},
-            )
-
-    app.api_route("/process", methods=["POST", "PUT"])(extract_content)
-    app.api_route("/", methods=["POST"])(extract_content)
+    @app.post("/v1/extract", openapi_extra=RAW)
+    async def extract(request: Request) -> dict[str, Any]:
+        return structured(await process(request))
 
     return app

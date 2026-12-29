@@ -12,6 +12,7 @@ import magic
 
 from ..config import Settings
 from . import image, pdf
+from ..result import Result
 
 logger = logging.getLogger("extractor-proxy")
 
@@ -35,38 +36,30 @@ def _decode_text(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def extract(data: bytes, settings: Settings) -> tuple[str, str]:
-    """Extract text from `data`, routing on its sniffed MIME type.
-
-    Returns a (content, method) tuple, where `method` is a short label
-    used in the service logs.
-    """
+def extract(data: bytes, settings: Settings) -> Result:
     mime_type = magic.from_buffer(data, mime=True)
     extension = mimetypes.guess_extension(mime_type)
 
     if extension in TESSERACT_IMAGE_EXTENSIONS:
-        return image.extract(data, settings), "Image OCR"
+        return Result(mime_type, "image_ocr", image.extract(data, settings))
 
     if extension == ".pdf":
-        return pdf.extract(data, settings), "PDF Inspector / OCR"
+        return pdf.extract(data, settings)
 
     # anydoc cannot sniff a bare CSV, so the format is passed explicitly.
     # A malformed CSV (ragged rows, broken quoting) must still be ingested,
     # so fall back to plain text rather than failing the whole request.
     if extension == ".csv":
         try:
-            return anydoc.to_markdown_bytes(data, "csv"), "Anydoc Native"
-        except Exception as e:
-            logger.warning(
-                f"anydoc failed to parse CSV ({str(e)}). "
-                f"Falling back to plain text..."
-            )
-            return _decode_text(data), "Native Text (CSV fallback)"
+            return Result(mime_type, "anydoc", anydoc.to_markdown_bytes(data, "csv"))
+        except Exception:
+            logger.warning("CSV parse failed; falling back to plain text")
+            return Result(mime_type, "csv_fallback", _decode_text(data))
 
     if extension in ANYDOC_EXTENSIONS:
-        return anydoc.to_markdown_bytes(data), "Anydoc Native"
+        return Result(mime_type, "anydoc", anydoc.to_markdown_bytes(data))
 
-    if mime_type.startswith("text"):
-        return _decode_text(data), "Native Text"
+    if mime_type.startswith("text/"):
+        return Result(mime_type, "native_text", _decode_text(data))
 
-    return "", "Unsupported filetype"
+    return Result(mime_type, "unsupported", "")

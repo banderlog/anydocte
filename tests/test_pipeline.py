@@ -71,9 +71,10 @@ def test_full_pipeline_image_ocr() -> None:
     buf = io.BytesIO()
     _make_image(EXPECTED).save(buf, format="PNG")
 
-    content, method = extract(buf.getvalue(), _settings())
+    result = extract(buf.getvalue(), _settings())
+    content, method = result.text, result.method
 
-    assert method == "Image OCR"
+    assert method == "image_ocr"
     assert EXPECTED in content
 
 
@@ -81,9 +82,10 @@ def test_full_pipeline_scanned_pdf_ocr() -> None:
     buf = io.BytesIO()
     _make_image(EXPECTED).convert("RGB").save(buf, format="PDF")
 
-    content, method = extract(buf.getvalue(), _settings())
+    result = extract(buf.getvalue(), _settings())
+    content, method = result.text, result.method
 
-    assert method == "PDF Inspector / OCR"
+    assert method == "pdf_ocr"
     assert EXPECTED in content
 
 
@@ -99,10 +101,12 @@ def test_full_pipeline_text_based_pdf_skips_ocr() -> None:
     data = _make_text_pdf(sentence)
 
     start = time.perf_counter()
-    content, method = extract(data, _settings())
+    result = extract(data, _settings())
+    content, method = result.text, result.method
     elapsed = time.perf_counter() - start
 
-    assert method == "PDF Inspector / OCR"
+    assert method == "native_pdf" and not result.ocr
+    assert result.pages is None and result.page_count == 1
     assert "quick brown fox" in content
     assert elapsed < 1.0, f"native PDF path took {elapsed:.2f}s; OCR likely ran"
 
@@ -117,9 +121,12 @@ def test_full_pipeline_multipage_scanned_pdf_spans_batches() -> None:
     buf = io.BytesIO()
     pages[0].save(buf, format="PDF", save_all=True, append_images=pages[1:])
 
-    content, method = extract(buf.getvalue(), _settings())
+    result = extract(buf.getvalue(), _settings())
+    content, method = result.text, result.method
 
-    assert method == "PDF Inspector / OCR"
+    assert method == "pdf_ocr"
+    assert result.page_count == 5 and result.pages is not None
+    assert all(w in page for w, page in zip(words, result.pages))
     for word in words:
         assert word in content, f"page {word} missing from batched OCR output"
     positions = [content.index(w) for w in words]
@@ -130,37 +137,41 @@ def test_full_pipeline_legacy_xls_is_unsupported_not_a_crash() -> None:
     """Legacy OLE2 Office files degrade to empty content, never a 500.
 
     anydoc has no `xls` format, so routing these to it would raise and become
-    an HTTP 500. This pins the deliberate `Unsupported filetype` outcome.
+    an HTTP 500. This pins the deliberate `unsupported` outcome.
     """
     ole2 = bytes([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) + b"\x00" * 504
 
-    content, method = extract(ole2, _settings())
+    result = extract(ole2, _settings())
+    content, method = result.text, result.method
 
-    assert method == "Unsupported filetype"
+    assert method == "unsupported"
     assert content == ""
 
 
 def test_full_pipeline_plain_text_native() -> None:
     """Real libmagic sniff of text/* takes the zero-OCR native path."""
-    content, method = extract(b"just some plain text\n", _settings())
+    result = extract(b"just some plain text\n", _settings())
+    content, method = result.text, result.method
 
-    assert method == "Native Text"
+    assert method == "native_text"
     assert "just some plain text" in content
 
 
 def test_full_pipeline_healthy_csv() -> None:
     """A well-formed CSV goes through the real anydoc CSV parser."""
-    content, method = extract(b"name,qty\nbolt,4\nnut,7\n", _settings())
+    result = extract(b"name,qty\nbolt,4\nnut,7\n", _settings())
+    content, method = result.text, result.method
 
-    assert method == "Anydoc Native"
+    assert method == "anydoc"
     assert "bolt" in content and "nut" in content
 
 
 def test_full_pipeline_single_column_csv_is_plain_text() -> None:
     """Real libmagic: no delimiter means no `text/csv`, so no anydoc table."""
-    content, method = extract(b"name\nbolt\nnut\n", _settings())
+    result = extract(b"name\nbolt\nnut\n", _settings())
+    content, method = result.text, result.method
 
-    assert method == "Native Text"
+    assert method == "native_text"
     assert "bolt" in content and "|" not in content
 
 
@@ -172,8 +183,9 @@ def test_full_pipeline_malformed_csv_is_never_lost() -> None:
     """
     data = b'a,b,c\n1,2,3\n"oops,5,6\n'
 
-    content, method = extract(data, _settings())
+    result = extract(data, _settings())
+    content, method = result.text, result.method
 
-    assert method in ("Anydoc Native", "Native Text (CSV fallback)")
+    assert method in ("anydoc", "csv_fallback")
     assert content.strip(), "malformed CSV produced no content at all"
     assert "oops" in content

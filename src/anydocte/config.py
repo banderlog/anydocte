@@ -28,10 +28,14 @@ class Settings:
     max_workers: int
     tesseract_config: str
     pdf_dpi: int
+    max_bytes: int = 32 * 1024 * 1024
+    max_pages: int = 500
+    timeout_seconds: int = 120
 
     def __post_init__(self) -> None:
-        # Caught here rather than deep inside ThreadPoolExecutor / the PDF
-        # renderer, so the failure names the setting that is wrong.
+        for name in ("max_bytes", "max_pages", "timeout_seconds"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1")
         if self.max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {self.max_workers}")
         if self.pdf_dpi < 1:
@@ -44,5 +48,8 @@ class Settings:
             tesseract_config=os.getenv(
                 "TESSERACT_CUSTOM_CONFIG", DEFAULT_TESSERACT_CONFIG
             ),
+            max_bytes=env_int("MAX_BYTES", cls.max_bytes),
+            max_pages=env_int("MAX_PAGES", cls.max_pages),
+            timeout_seconds=env_int("TIMEOUT_SECONDS", cls.timeout_seconds),
             pdf_dpi=env_int("PDF_DPI", DEFAULT_PDF_DPI),
         )

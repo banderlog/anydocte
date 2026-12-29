@@ -8,6 +8,7 @@ from pdf2image import convert_from_bytes, pdfinfo_from_bytes
 import pytesseract
 
 from ..config import Settings
+from ..result import PageLimitExceeded, Result
 
 logger = logging.getLogger("extractor-proxy")
 
@@ -27,69 +28,53 @@ def _page_count(pdf_bytes: bytes) -> Optional[int]:
         return None
 
 
-def _full_pdf_ocr(pdf_bytes: bytes, settings: Settings) -> str:
-    total = _page_count(pdf_bytes)
-    if total is not None:
-        logger.info(f"OCR rendering {total} page(s) in batches of {OCR_PAGE_BATCH}")
-
+def _full_pdf_ocr(pdf_bytes: bytes, settings: Settings, total: int) -> Result:
     extracted_pages: List[str] = []
     first = 1
-    while total is None or first <= total:
-        last = first + OCR_PAGE_BATCH - 1
-        if total is not None:
-            last = min(last, total)
+    while first <= total:
+        last = min(first + OCR_PAGE_BATCH - 1, total)
         pages = convert_from_bytes(
             pdf_bytes, fmt="png", dpi=settings.pdf_dpi, first_page=first, last_page=last
         )
-        if not pages:
-            break
-        for page in pages:
-            try:
-                extracted_pages.append(
-                    pytesseract.image_to_string(
-                        page, config=settings.tesseract_config
-                    ).strip()
-                )
-            finally:
-                # Release each rendered bitmap as soon as it is consumed.
+        remaining = iter(pages)
+        try:
+            if len(pages) != last - first + 1:
+                raise ValueError("Incomplete PDF render")
+            for page in remaining:
+                try:
+                    extracted_pages.append(
+                        pytesseract.image_to_string(
+                            page, config=settings.tesseract_config
+                        ).strip()
+                    )
+                finally:
+                    page.close()
+        finally:
+            # On failure also release the rest of this rendered batch.
+            for page in remaining:
                 page.close()
         first = last + 1
 
-    return "\n\n".join(filter(None, extracted_pages))
+    text = "\n\n".join(filter(None, extracted_pages))
+    return Result("application/pdf", "pdf_ocr", text, total, extracted_pages)
 
 
-def extract(pdf_bytes: bytes, settings: Settings) -> str:
+def extract(pdf_bytes: bytes, settings: Settings) -> Result:
+    total = _page_count(pdf_bytes)
+    if total is None or total < 1:
+        raise ValueError("Cannot verify PDF page count")
+    if total > settings.max_pages:
+        raise PageLimitExceeded
     try:
         result = pdf_inspector.process_pdf_bytes(pdf_bytes)
-        pdf_type = getattr(result, "pdf_type", "").lower()
         markdown = getattr(result, "markdown", None)
-        pages_needing_ocr = getattr(result, "pages_needing_ocr", [])
-
-        logger.info(
-            f"PDF Inspector: type='{pdf_type}', confidence={getattr(result, 'confidence', 1.0):.2f}, "
-            f"pages_needing_ocr={pages_needing_ocr}"
-        )
-
-        if pdf_type == "text_based" and markdown and len(markdown.strip()) > 20:
-            logger.info("PDF Method: Native Markdown (pdf-inspector / Zero OCR)")
-            # pdf_inspector is untyped, so `markdown` is Any; narrow it here.
-            native: str = markdown.strip()
-            return native
-
-        if pdf_type == "mixed" and pages_needing_ocr:
-            logger.info(
-                f"PDF Method: Mixed detected (needs OCR on {pages_needing_ocr}). "
-                f"Running OCR config: '{settings.tesseract_config}'..."
-            )
-            return _full_pdf_ocr(pdf_bytes, settings)
-
-    except Exception as e:
-        logger.warning(
-            f"pdf-inspector failed to inspect PDF ({str(e)}). Cascading to standard OCR..."
-        )
-
-    logger.info(
-        f"PDF Method: Scanned/Image PDF -> Running Tesseract OCR "
-        f"config: '{settings.tesseract_config}' (DPI: {settings.pdf_dpi})"
-    )
-    return _full_pdf_ocr(pdf_bytes, settings)
+        if (
+            getattr(result, "pdf_type", "").lower() == "text_based"
+            and isinstance(markdown, str)
+            and len(markdown.strip()) > 20
+        ):
+            # Inspector gives document Markdown, not verified page boundaries.
+            return Result("application/pdf", "native_pdf", markdown.strip(), total)
+    except Exception:
+        logger.warning("PDF inspection failed; falling back to OCR")
+    return _full_pdf_ocr(pdf_bytes, settings, total)

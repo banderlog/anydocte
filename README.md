@@ -1,31 +1,37 @@
 # Anydocte
 
-This repo provides an external document extraction service for integration of anydoc with openwebui.  
-But it has a FAST/REST API, thus it can be used anywhere.
+Private raw-byte document extraction for Open WebUI and structured API clients.
+See **[HTTP API v1 and migration guide](API.md)** for examples, metadata,
+page numbering, error handling and resource limits. Breaking change: `POST /`
+and unversioned `/process` are removed. Pin the old release for legacy callers.
 
-Anydoc can't do OCR, so pdf_inspector is used to check if PDF needs OCR, than tesseract runs if needed.
+| Method | Path          | Result                                           |
+| ---    | ---           | ---                                              |
+| GET    | `/health`     | Liveness and configuration                       |
+| PUT    | `/v1/process` | Open WebUI documents with metadata               |
+| POST   | `/v1/extract` | Structured result with outcome and page evidence |
 
 File types are detected from the **content** with libmagic, not from the
 filename, so a mislabeled upload still takes the right path:
 
- | Detected type                               | Handling                                                    |
- | ---                                         | ---                                                         |
- | png/jpg/jpeg/tiff/bmp/webp                  | Tesseract OCR                                               |
- | pdf                                         | pdf_inspector; OCR only for scanned/mixed pages             |
- | csv                                         | anydoc → markdown (falls back to plain text if unparseable) |
- | doc/docx/odt/ppt/pptx/rtf/epub/xlsx/ods/odp | anydoc → markdown                                           |
- | any other `text/*`                          | decoded as UTF-8 directly                                   |
- | anything else                               | rejected as unsupported                                     |
+| Detected type                               | Handling                                                    |
+| ---                                         | ---                                                         |
+| png/jpg/jpeg/tiff/bmp/webp                  | Tesseract OCR                                               |
+| pdf                                         | pdf_inspector; full OCR for scanned/mixed PDFs              |
+| csv                                         | anydoc → markdown (falls back to plain text if unparseable) |
+| doc/docx/odt/ppt/pptx/rtf/epub/xlsx/ods/odp | anydoc → markdown                                           |
+| any other `text/*`                          | decoded as UTF-8 directly                                   |
+| anything else                               | reported as unsupported                                     |
 
 > [!note]
 > legacy **`.xls`** (Excel 97–2003) is *not* supported — anydoc has no `xls`
-> format — so those uploads return empty content rather than an error.
+> format — so those uploads return `unsupported` or HTTP 415.
 > Convert them to `.xlsx` first.
 
 
 ## Dependencies
 
-- System:
+- System (POSIX; worker cancellation uses process groups):
     - tesseract-ocr
     - poppler-utils
     - libmagic (the `file` package; `python-magic` loads it at runtime)
@@ -72,46 +78,24 @@ TESSERACT_CUSTOM_CONFIG='-l eng --psm 6' \
 
 #### 1.2 Docker way
 
-##### 1.2.1 Quick start
+Build the matching image locally (do not assume the published `latest` has v1):
 
 ```bash
-# it will pull "full" image with all languages
-docker run --rm -p 5005:5005 banderlog013/anydocte:latest
-```
-
-##### 1.2.2 Build from scratch
-
-```bash
-# build image
 nix-build docker_full.nix
-
-# load image
 docker load < result
-
-# start container
-docker run --rm -p 5005:5005 \
-  -e PDF_DPI=300 \
-  anydocte:0.3.0-full
+# Set VERSION to the version reported by docker load:
+docker run --rm -p 127.0.0.1:5005:5005 -e PDF_DPI=300 "anydocte:${VERSION}-full"
 ```
 
+### 2. Configure Open WebUI
 
-### 2. Set settings in openwebui
-
-1. Admin -> Settings -> Documents -> Select "External"
-2. Fill "Document Loader URL"
-3. Fill some random symbols in "API key"
-4. Add `image/*` to "Supported Media MIME Types"
-
----
+1. Admin → Settings → Documents → select **External**.
+2. Set **Document Loader URL** to `http://anydocte:5005/v1` using the backend-reachable host, not the full route.
+3. Set a nonempty API key. AnyDocTE does **not** authenticate; see [network settings](API.md).
+4. Add `image/*` to Supported Media MIME Types if needed.
 
 ## Args and Envs
 
-```text
-  --host HOST           Host address to bind to
-  --port PORT           Port to bind to
-  --max-workers MAX_WORKERS
-                        Number of worker threads (default: from MAX_WORKERS or CPU count)
-  --tesseract-config TESSERACT_CONFIG
-                        Custom Tesseract config flags (e.g. '-l rus+eng+ukr --oem 1 --psm 3')
-  --pdf-dpi PDF_DPI     DPI resolution for rendering PDF pages to images (default: 200)
-```
+See [resource controls](API.md#resource-controls) for limits, defaults and CLI
+overrides. Bind address and port: `HOST` / `--host` (default `0.0.0.0`),
+`PORT` / `--port` (default `5005`). Prefer loopback or an isolated service network.

@@ -9,24 +9,16 @@ Precedence: explicit user instruction > this Constitution > habit.
 
 ## 1. Identity
 
-AnyDocTE is a universal document-extraction proxy for Open WebUI. It accepts
+AnyDocTE is a universal document-extraction proxy for Open WebUI and structured clients. It accepts
 raw document bytes over HTTP and returns extracted text content.
 
 Pipeline by file type (dispatch lives in `src/anydocte/extractors/__init__.py`).
 Routing is **content-based**: the MIME type is sniffed from the bytes with
 libmagic and mapped to an extension via `mimetypes.guess_extension`. The
-client-supplied `X-Filename` is used for logging only and never influences
-routing.
+client-supplied `X-Filename` is ignored: never use it for logging or routing.
 
-| Sniffed type | Path | Method label in logs |
-|---|---|---|
-| Images (png/jpg/jpeg/tiff/bmp/webp) | Tesseract OCR | `Image OCR` |
-| `application/pdf` | pdf_inspector analysis; OCR fallback for scanned pages | `PDF Inspector / OCR` |
-| `text/csv` | anydoc → markdown (format passed explicitly) | `Anydoc Native` |
-| `text/csv` that anydoc cannot parse | UTF-8 decode, never a 500 | `Native Text (CSV fallback)` |
-| Office/OpenDocument/rtf/epub | anydoc → markdown | `Anydoc Native` |
-| Any other `text/*` | UTF-8 decode (`errors="replace"`) | `Native Text` |
-| Anything else | no extraction; empty content | `Unsupported filetype` |
+See [API.md](API.md) for versioned methods and [README.md](README.md) for
+the dispatch table. Both endpoints share one extraction pipeline.
 
 **A single-column CSV is not sniffed as CSV.** libmagic only reports
 `text/csv` when it sees a delimiter, so `name\nbolt\nnut\n` comes back as
@@ -38,8 +30,8 @@ A test pins this so the behaviour is not mistaken for a regression.
 **Legacy `.xls` is deliberately unsupported.** anydoc's format list is
 `csv, doc, docx, epub, odp, ods, odt, pdf, ppt, pptx, rtf, xlsx` — there is no
 `xls`, and autodetect on OLE2 bytes raises. Adding `.xls` to
-`ANYDOC_EXTENSIONS` would therefore convert today's clean `200` + empty content
-into a `500` for every such upload. It stays in the `Unsupported filetype` row
+`ANYDOC_EXTENSIONS` would therefore convert an explicit unsupported result
+into a `500` for every such upload. It stays unsupported
 until anydoc grows real support; a test pins this. Note `.doc`/`.ppt` *are*
 anydoc formats and do route to it.
 
@@ -55,13 +47,10 @@ Non-negotiable without an explicit user decision:
 1. **Raw streams only.** The API accepts the request body as raw bytes.
    Multipart/form-data parsing was deliberately removed; do not re-add it,
    and do not re-declare `python-multipart` as a dependency.
-2. **Exact wire contract.** Response shapes, HTTP codes, and message strings
-   in §3 are byte-stable — downstream code parses them.
-3. **Log wording is stable.** The logger is named `extractor-proxy` and the
-   message templates (e.g. `Ingested via Raw Stream: '...'`,
-   `SUCCESS: Extracted '...' [Method: ...]`,
-   `FAILURE: Processing error on '...'. Details: ...`) may be reworded only
-   with user approval.
+2. **Versioned wire contract.** The owner approved the breaking v1 transition.
+   Do not restore legacy aliases. Preserve §3 unless explicitly approved.
+3. **Safe logs.** Logger `extractor-proxy` may record outcomes and methods,
+   not filenames, document contents, request headers or exception details.
 4. **No new runtime dependencies** without user approval. Dev-only additions
    (pytest / mypy plugins, etc.) are fine.
 5. **Two test tiers.** Unit/API tests must not require the OCR stack —
@@ -76,10 +65,9 @@ Non-negotiable without an explicit user decision:
    They are bind-time transport arguments handed straight to `uvicorn.run()`
    and never reach `create_app`, so they stay in the argparse defaults;
    `Settings` carries extraction config only. This is deliberate — do not
-   "fix" it by adding them, and note `/health` echoes `Settings`, so new
-   fields there would change the response shape frozen in §3.
+   "fix" it by adding them, and note `/health` echoes only the established subset of `Settings`.
 7. **Transport stays in `app.py`, logic stays in `extractors/`.**
-   `app.py` imports the dispatch function only; `cli.py` contains no
+   `app.py` calls the worker, which imports dispatch; `cli.py` contains no
    business logic.
 8. **Verification is not optional.** Run the full protocol in §5 before
    declaring anything done, and report the results.
@@ -91,43 +79,15 @@ Non-negotiable without an explicit user decision:
 
 ## 3. Behavior contract
 
-### Endpoints
+[API.md](API.md) is the normative HTTP contract and migration guide.
+Only `GET /health`, `PUT /v1/process` and `POST /v1/extract` are application
+routes. Keep FastAPI docs available. Do not introduce compatibility aliases.
+Preserve health fields, raw streams, zero-based page evidence, explicit
+outcomes and sanitized errors. Both routes share bounded admission before
+body buffering, byte and PDF page limits, and a deadline including upload.
 
-| Route | Methods | Purpose |
-|---|---|---|
-| `/health` | GET | Liveness + runtime config echo |
-| `/process` | POST, PUT | Extraction |
-| `/` | POST | Alias of `/process` |
-
-- The input filename comes from the `X-Filename` header; default
-  `document.docx`.
-- Body may be empty; everything is bytes.
-
-### Responses
-
-| Case | Status | Body (exact) |
-|---|---|---|
-| Success | 200 | `{"page_content": "<content, .strip() applied>", "metadata": {}}` |
-| Empty body | 400 | `{"detail": "Empty request payload received."}` |
-| Any exception in the extraction pipeline | 500 | `{"detail": "Internal pipeline crash: <str(e)>"}` |
-
-`GET /health` returns exactly:
-
-```json
-{"status": "healthy", "max_workers": N, "tesseract_custom_config": "<str>", "pdf_dpi": N}
-```
-
-### Configuration
-
-Environment variables are read **once** at startup; CLI flags override env.
-
-| Env var | Flag | Default |
-|---|---|---|
-| `HOST` | `--host` | `0.0.0.0` |
-| `PORT` | `--port` | `5005` |
-| `MAX_WORKERS` | `--max-workers` | CPU count (fallback 4) |
-| `TESSERACT_CUSTOM_CONFIG` | `--tesseract-config` | `-l eng+ukr+rus --oem 1 --psm 3` |
-| `PDF_DPI` | `--pdf-dpi` | `200` |
+Configuration is specified in [API.md](API.md#resource-controls); binding
+uses `HOST` / `--host` (`0.0.0.0`) and `PORT` / `--port` (`5005`).
 
 ## 4. Architecture map
 
@@ -139,8 +99,10 @@ src/anydocte/
 ├── config.py        # frozen Settings (validated in __post_init__) +
 │                    # Settings.from_env() + env_int()
 ├── app.py           # create_app(settings): HTTP ingestion + routing only
+├── result.py        # shared extraction result
+├── worker.py        # per-request process group and cancellation
 └── extractors/
-    ├── __init__.py  # libmagic MIME dispatch → (content, method_label);
+    ├── __init__.py  # libmagic MIME dispatch → Result;
     │                # anydoc + native-text paths are inlined here
     ├── image.py     # tesseract image OCR
     └── pdf.py       # pdf_inspector smart routing + batched OCR fallback
@@ -159,7 +121,7 @@ Rules:
   dispatch branch in its `__init__.py` + at least one test in `tests/`.
   Dispatch branches key off the sniffed MIME type, never off `X-Filename`.
 - **Corrupt CSV degrades, never fails.** A CSV that anydoc cannot parse is
-  ingested as plain text (`Native Text (CSV fallback)`) with a `WARNING`,
+  ingested as plain text (`csv_fallback`) with a `WARNING`,
   because a partially-readable file beats a lost one. This tolerance is
   deliberately scoped to CSV only — every other extractor still propagates
   its exception to the 500 handler in §3.
@@ -182,7 +144,7 @@ Rules:
 Run ALL of the following before declaring a change done, and report results:
 
 ```bash
-/workspace/.venv/bin/pytest -q      # expect 75/75 passed (66 unit + 9 full-pipeline)
+/workspace/.venv/bin/pytest -q      # expect all tests passing
 /workspace/.venv/bin/mypy           # expect: no issues found
                                     # (src/anydocte is checked strictly via a
                                     #  per-module override; tests stay lenient)
@@ -198,8 +160,8 @@ Full-pipeline smoke (real OCR; the stack is guaranteed in §6):
 ```bash
 /workspace/.venv/bin/anydocte --port 5005 &
 curl -s localhost:5005/health
-curl -s -X POST localhost:5005/process -H 'X-Filename: a.png' --data-binary @a.png
-curl -s -X POST localhost:5005/process -H 'X-Filename: a.pdf' --data-binary @a.pdf
+curl -s -X POST localhost:5005/v1/extract --data-binary @a.png
+curl -s -X PUT localhost:5005/v1/process --data-binary @a.pdf
 ```
 
 ## 6. Environment facts

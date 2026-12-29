@@ -39,7 +39,7 @@ def build_arg_parser(settings: Settings) -> argparse.ArgumentParser:
         "--max-workers",
         type=int,
         default=settings.max_workers,
-        help="Number of worker threads (default: from MAX_WORKERS or CPU count)",
+        help="Concurrent request slots (default: from MAX_WORKERS or CPU count)",
     )
     parser.add_argument(
         "--tesseract-config",
@@ -53,6 +53,21 @@ def build_arg_parser(settings: Settings) -> argparse.ArgumentParser:
         default=settings.pdf_dpi,
         help="DPI resolution for rendering PDF pages to images (default: 200)",
     )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=settings.max_bytes,
+        help="Maximum raw upload bytes",
+    )
+    parser.add_argument(
+        "--max-pages", type=int, default=settings.max_pages, help="Maximum PDF pages"
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=settings.timeout_seconds,
+        help="Request deadline in seconds",
+    )
     return parser
 
 
@@ -61,6 +76,9 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         max_workers=args.max_workers,
         tesseract_config=args.tesseract_config,
         pdf_dpi=args.pdf_dpi,
+        max_bytes=args.max_bytes,
+        max_pages=args.max_pages,
+        timeout_seconds=args.timeout_seconds,
     )
 
 
